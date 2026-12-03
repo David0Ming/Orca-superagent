@@ -39,9 +39,9 @@ test('unattended panel shows all unfinished rows, matching divider count and dis
   const dormant = { ...run, canReassess: false, workers: [], messages: [], tasks: ['blocked', 'pending', 'ready', 'failed', 'dispatched', 'completed', 'cancelled'].map(task) }
   const panel = await mount(main, { host: mockHost({ requests: { 'osa-tasks.list': { ...data, runs: [dormant] } } }) })
   try {
-    assert.ok(panel.find({ type: 'Text', text: '待处理' }))
+    assert.ok(panel.find({ type: 'Text', text: '需要你' }))
     for (const status of ['blocked', 'pending', 'ready', 'failed', 'dispatched']) assert.ok(panel.find({ type: 'ListItem', label: `${status} task` }))
-    for (const row of main.rows({ ...data, runs: [dormant] }).filter(row => row.section === 'attention')) assert.ok(panel.find({ type: 'Text', text: row.summary }))
+    assert.equal(panel.findAll({ type: 'Text', text: /无 Router 可处理/ }).length, 5)
     assert.ok(panel.find({ type: 'Text', text: '5 / 5 项待办' }))
     assert.equal(panel.findAll({ type: 'Text', text: '5' }).length, 1)
     assert.equal(panel.find({ type: 'ListItem', label: 'completed task' }), null)
@@ -53,6 +53,15 @@ test('unattended panel shows all unfinished rows, matching divider count and dis
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.warnings, [])
   } finally { await panel.unmount() }
+})
+
+test('a Router does not make a stopped dispatch active; cancelled tickets stay historical with live workers', () => {
+  const current = { ...run, canReassess: true, messages: [], tasks: ['pending', 'ready', 'dispatched', 'failed', 'cancelled'].map(task), workers: [] }
+  assert.deepEqual(main.rows({ ...data, runs: [current] }).map(row => [row.taskId, row.section]), [
+    ['pending', 'waiting'], ['ready', 'ready'], ['dispatched', 'attention'], ['failed', 'attention'], ['cancelled', 'history'],
+  ])
+  const retired = { ...current, workers: [{ ...run.workers[0], taskId: 'cancelled', dispatchId: 'ctx_cancelled' }] }
+  assert.equal(main.rows({ ...data, runs: [retired] }).find(row => row.taskId === 'cancelled')?.section, 'history')
 })
 
 test('scope, search, filters, grouping, folding and read-only title details', async () => {
@@ -349,11 +358,11 @@ test('completed totals include only active Runs, follow actual assignment and ap
 
 test('blocked shows the owner question and native dependencies, never a derived condition', () => {
   const summary = (evidence: Partial<TaskView>) => main.rows({ ...data, runs: [{ ...run, tasks: [{ ...task('blocked'), ...evidence }], messages: [] }] })[0].summary
-  assert.equal(summary({ result: '问题：给别的冻结路径还是排同窗双采？' }), '问题：给别的冻结路径还是排同窗双采？')
-  assert.equal(summary({ dependencies: ['镜像构建'], result: '问题：先改哪一处？' }), '依赖：镜像构建；问题：先改哪一处？')
-  assert.equal(summary({ dependencies: ['镜像构建'] }), '依赖：镜像构建；受阻但未写明要你决定什么')
-  assert.equal(summary({ resultTitle: '等生产窗口', spec: '【前置】等待生产窗口' }), '受阻但未写明要你决定什么')
-  assert.equal(summary({ result: '等待：生产窗口；解除：owner确认窗口可用' }), '受阻但未写明要你决定什么；记录：等待：生产窗口；解除：owner确认窗口可用')
+  assert.equal(summary({ result: '问题：给别的冻结路径还是排同窗双采？' }), '需要人回复 · 问题：给别的冻结路径还是排同窗双采？')
+  assert.equal(summary({ dependencies: ['镜像构建'], result: '问题：先改哪一处？' }), '需要人回复 · 依赖：镜像构建；问题：先改哪一处？')
+  assert.equal(summary({ dependencies: ['镜像构建'] }), '需要人回复 · 依赖：镜像构建；受阻但未写明要你决定什么')
+  assert.equal(summary({ resultTitle: '等生产窗口', spec: '【前置】等待生产窗口' }), '需要人回复 · 受阻但未写明要你决定什么')
+  assert.equal(summary({ result: '等待：生产窗口；解除：owner确认窗口可用' }), '需要人回复 · 受阻但未写明要你决定什么；记录：等待：生产窗口；解除：owner确认窗口可用')
 })
 
 test('three blocked tickets in a dead Run stay in attention without a duplicate historical summary', () => {
