@@ -1,11 +1,12 @@
 import { atom, derived, read, set, plugin, Stack, Row, Text, Button, IconButton, Box, Separator, RelativeTime, List, ListItem, Callout, Skeleton, Input, Select, CodeView, Image, env, type Tone, type PanelContext } from 'orca'
-import { COMPLETED_STATUSES, isActionableMessage, belongsToTask, isLiveRun, blockedQuestion, isSystemReceipt } from './protocol'
+import { COMPLETED_STATUSES, isActionableMessage, belongsToTask, isLiveRun, blockedQuestion } from './protocol'
 import type { Action, Detail, MessageView, RunView, Section, Selection, Snapshot, TaskView, WorkerView } from './protocol'
+import { CACHE_VERSION, cachePreview, migrateCache, type CachedSnapshot } from './cache'
+export { cachePreview } from './cache'
 
-const CACHE_VERSION = 3
-const cachedSnapshot = atom<Snapshot | null>('last-snapshot', null, { persist: 'workspace', version: CACHE_VERSION, migrate: () => null })
+const cachedSnapshot = atom<CachedSnapshot | null>('last-snapshot', null, { persist: 'workspace', version: CACHE_VERSION, migrate: migrateCache })
 const freshSnapshot = atom<Snapshot | null>(null)
-const snapshot = derived(() => read(freshSnapshot) || read(cachedSnapshot))
+const snapshot = derived<CachedSnapshot | null>(() => read(freshSnapshot) || read(cachedSnapshot))
 const error = atom('')
 const busy = atom(false)
 const limit = atom(20)
@@ -118,15 +119,6 @@ function toggle(state: typeof expanded, key: string) {
   const current = read(state)
   set(state, current.includes(key) ? current.filter(id => id !== key) : [...current, key])
 }
-export function cachePreview(data: Snapshot): Snapshot | null {
-  const preview = { ...data, runs: data.runs.map(run => ({ ...run, objective: run.objective.slice(0, 80),
-    tasks: run.tasks.map(task => ({ ...task, spec: '', result: '', resultTitle: task.resultTitle || task.result.slice(0, 80),
-      ...(task.status === 'blocked' ? { blockedQuestion: task.blockedQuestion || blockedQuestion(task) } : {}) })),
-    messages: run.messages.map(message => ({ ...message, subject: message.subject.slice(0, 120), body: message.body.slice(0, 80), systemReceipt: isSystemReceipt(message) })),
-  })) }
-  // Orca limits each persisted atom to 256 KiB of UTF-8, including its version envelope.
-  return new TextEncoder().encode(JSON.stringify({ version: CACHE_VERSION, value: preview })).length <= 262144 ? preview : null
-}
 async function refresh(force = false) {
   if (read(busy)) return
   set(busy, true)
@@ -134,9 +126,14 @@ async function refresh(force = false) {
   try {
     const next = await plugin.request('osa-tasks.list', { limit: read(limit), query: searched, force }, { timeoutMs: 60000 })
     set(freshSnapshot, next)
-    const preview = cachePreview(next)
-    set(cachedSnapshot, preview)
-    set(error, preview ? '' : '列表已更新；快照超过 Orca 256 KiB 缓存上限，本次不保留缓存。')
+    const focusedWorkspace = read(chosenWorkspace) || next.currentWorkspace
+    const focusedProject = read(chosenProject) || next.currentProject
+    const priorityRunIds = next.runs.filter(run => read(expanded).some(key => key.startsWith(`${run.runId}:`))
+      || read(scope) === 'workspace' && run.workers.some(worker => worker.workspace === focusedWorkspace)
+      || read(scope) === 'project' && (run.project === focusedProject || run.workers.some(worker => next.workspaces.some(workspace => workspace.id === worker.workspace && workspace.project === focusedProject))))
+      .map(run => run.runId)
+    set(cachedSnapshot, cachePreview(next, priorityRunIds))
+    set(error, '')
   } catch (e) { set(error, String(e)) }
   finally {
     set(busy, false)
@@ -273,6 +270,7 @@ export default function Panel() {
     if (becameVisible) void Promise.resolve().then(() => { if (!ctx.signal.aborted && read(ctx.visible)) void refresh(true) })
   }
   const data = read(snapshot)
+  const fresh = read(freshSnapshot)
   const all = data ? rows(data) : []
   const needle = read(query).trim().toLocaleLowerCase()
   const filtered = all.filter(item => (read(scope) === 'all' || (read(scope) === 'workspace' ? item.workspace === (read(chosenWorkspace) || data?.currentWorkspace) : item.project === (read(chosenProject) || data?.currentProject)))
@@ -280,9 +278,9 @@ export default function Panel() {
     && (read(stateFilter) === 'all' || item.section === read(stateFilter))
     && (!needle || [item.title, item.preview, item.task?.spec, item.task?.result, item.task?.searchMatch, item.run.name, item.agent, item.workspaceName, item.status, ...item.messages.map(message => message.body)].join(' ').toLocaleLowerCase().includes(needle)))
     .sort((a, b) => read(sort) === 'title' ? a.title.localeCompare(b.title) : (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
-  const completed = data ? completedCounts(data, read(grouping), {
-    ...(read(scope) === 'workspace' ? { workspace: read(chosenWorkspace) || data.currentWorkspace } : {}),
-    ...(read(scope) === 'project' ? { project: read(chosenProject) || data.currentProject } : {}),
+  const completed = fresh ? completedCounts(fresh, read(grouping), {
+    ...(read(scope) === 'workspace' ? { workspace: read(chosenWorkspace) || fresh.currentWorkspace } : {}),
+    ...(read(scope) === 'project' ? { project: read(chosenProject) || fresh.currentProject } : {}),
     ...(read(agentFilter) !== 'all' ? { agent: read(agentFilter) } : {}),
   }) : new Map<string, number>()
   const countedGroups = new Set<string>()
@@ -310,12 +308,13 @@ export default function Panel() {
         <Select label="分组" value={read(grouping)} options={[{ value: 'run', label: 'Router 收件箱' }, { value: 'project', label: '项目' }, { value: 'workspace', label: '工作区' }, { value: 'agent', label: '智能体' }]} onChange={value => set(grouping, value)} />
       </Stack>}
       <Row justify="between">
-        <Text size="xs">{filtered.filter(item => item.section !== 'history').length} / {all.filter(item => item.section !== 'history').length} 项待办</Text>
+        <Text size="xs">{fresh ? `${filtered.filter(item => item.section !== 'history').length} / ${all.filter(item => item.section !== 'history').length} 项待办` : '缓存预览 · 统计等待刷新'}</Text>
         <Select label="排序" labelHidden value={read(sort)} options={[{ value: 'newest', label: '最后更新' }, { value: 'title', label: '标题' }]} onChange={value => set(sort, value)} />
       </Row>
     </Box>
     <Separator />
     {read(error) && <Callout tone="danger">{read(error)}</Callout>}
+    {!fresh && data?.cache?.truncated && <Box padding="sm"><Text size="xs" muted>缓存已裁剪，显示的是最近 {data.runs.length} 个 Run（优先当前范围；省略 {data.cache.omittedRuns} 个 Run、{data.cache.omittedTasks} 个任务、{data.cache.omittedMessages} 条消息、{data.cache.omittedWorkers} 个执行记录、{data.cache.omittedCompletedTasks} 个完成标识）；正在获取最新数据。</Text></Box>}
     {data?.warnings.map(warning => <Callout key={warning} tone="warning">{warning}</Callout>)}
     {read(result) && <Box padding="sm" gap="xs"><Text size="xs">{read(result)}</Text>{read(receipt) && <CodeView code={read(receipt)} wrap maxHeight="sm" />}</Box>}
     {!data && <Skeleton />}
@@ -343,7 +342,7 @@ export default function Panel() {
           return <Stack key={key} gap="none">
             <Separator />
             <Box background="muted"><List label={`${group.name} · 分组`}><ListItem key={key} icon={closed ? 'next' : 'expand'} onPress={() => toggle(collapsed, key)}>
-              <Row justify="between"><Box grow minWidth={0}><Text size="xs" weight="semibold" truncate>{group.name}</Text></Box>{completedCount > 0 && <Box shrink={false}><Text size="xs" muted>已完成 {completedCount}</Text></Box>}<Box border radius="sm" background="card" minWidth={24} height={18} align="center" justify="center" shrink={false}><Text size="xs" weight="medium">{group.items.length}</Text></Box></Row>
+              <Row justify="between"><Box grow minWidth={0}><Text size="xs" weight="semibold" truncate>{group.name}</Text></Box>{completedCount > 0 && <Box shrink={false}><Text size="xs" muted>已完成 {completedCount}</Text></Box>}{fresh && <Box border radius="sm" background="card" minWidth={24} height={18} align="center" justify="center" shrink={false}><Text size="xs" weight="medium">{group.items.length}</Text></Box>}</Row>
             </ListItem></List></Box>
             <Separator />
             {!closed && group.items.map(item => <SessionRow key={item.key} item={item} />)}

@@ -387,7 +387,7 @@ test('visibility changes reuse an already running fresh request', async () => {
 
 
 
-test('UTF-8-sized preview cache preserves rows while rejecting oversized persisted values', () => {
+test('UTF-8-sized preview cache preserves rows and bounds oversized workspace metadata', () => {
   const large = { ...data, runs: [{ ...run,
     tasks: Array.from({ length: 150 }, (_, index) => ({ ...task('blocked'), id: `task_${index}`, spec: '背景资料'.repeat(150), result: '问题：owner先确认窗口可用？' })),
     messages: Array.from({ length: 150 }, (_, index) => ({ ...run.messages[0], id: `message_${index}`, subject: '', body: '中文正文'.repeat(150) + ' Worker stopped without reporting' })),
@@ -401,18 +401,22 @@ test('UTF-8-sized preview cache preserves rows while rejecting oversized persist
   assert.equal(preview.runs[0].messages.length, 150)
   assert.equal(preview.runs[0].tasks[0].blockedQuestion, '问题：owner先确认窗口可用？')
   assert.equal(isActionableMessage(preview.runs[0].messages[0], preview.runs[0]), false)
-  assert.equal(main.cachePreview({ ...large, workspaces: [{ ...data.workspaces[0], path: '路径'.repeat(150000) }] }), null)
+  const bounded = main.cachePreview({ ...large, workspaces: [{ ...data.workspaces[0], path: '路径'.repeat(150000) }] })
+  assert.ok(new TextEncoder().encode(JSON.stringify(bounded)).length <= 250000)
+  assert.equal(bounded.cache?.truncated, true)
 })
 
-test('old full cache is invalidated; oversized cache leaves fresh data visible with an explicit warning', async () => {
+test('old full cache remains readable; large refresh keeps fresh data without a cache-limit warning', async () => {
   let firstTree = ''
   const oversized = { ...data, workspaces: [{ ...data.workspaces[0], path: '路径'.repeat(150000) }] }
   const wrapped = { ...main, default: () => { const tree = main.default(); if (!firstTree) firstTree = JSON.stringify(tree); return tree } }
   const panel = await mount(wrapped, { persisted: { workspace: { 'last-snapshot': data } }, host: mockHost({ requests: { 'osa-tasks.list': oversized } }) })
   try {
-    assert.equal(firstTree.includes('dispatched task'), false)
+    assert.equal(firstTree.includes('dispatched task'), true)
     assert.ok(panel.find({ type: 'ListItem', label: 'ready task' }))
-    assert.ok(panel.find({ type: 'Callout', text: '列表已更新；快照超过 Orca 256 KiB 缓存上限，本次不保留缓存。' }))
+    assert.equal(panel.find({ type: 'Callout' }), null)
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
   } finally { await panel.unmount() }
 })
 
