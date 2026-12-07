@@ -48,25 +48,23 @@ export function rows(data: Snapshot): Item[] {
   const items: Item[] = []
   for (const run of data.runs) {
     const live = isLiveRun(run)
-    const hasLiveWorker = run.workers.some(worker => worker.liveness === 'live')
-    // A Run with no bound Router and no live worker is dormant: keep its tickets out of the working sections.
-    const dormant = run.canReassess === false && !hasLiveWorker
     for (const task of run.tasks) {
       if (DONE.has(task.status)) continue
       const worker = run.workers.find(w => w.dispatchId === task.dispatchId) || run.workers.find(w => w.taskId === task.id)
-      const section: Section = dormant ? 'history' : task.status === 'blocked' ? 'attention'
+      const cancelled = task.status === 'cancelled' || task.status === 'failed' && /^cancelled(?::|：|\s|$)/i.test(task.result)
+      const unattended = !cancelled && !run.canReassess && worker?.liveness !== 'live'
+      const section: Section = cancelled ? 'history' : task.status === 'blocked' || task.status === 'failed' || unattended ? 'attention'
         : task.status === 'ready' ? 'ready'
         : task.status === 'pending' ? 'waiting'
-        : task.status === 'failed' ? live ? 'attention' : 'history'
-        : task.status === 'dispatched' || worker?.liveness === 'live' ? 'active' : 'history'
+        : worker?.liveness === 'live' ? 'active' : 'attention'
       const workspace = data.workspaces.find(w => w.id === worker?.workspace)
       const runWorkspace = data.workspaces.find(w => run.workers.some(worker => worker.workspace === w.id))
       const messages = run.messages.filter(message => belongsToTask(message, task, worker))
       items.push({ key: `${run.runId}:${task.id}`, runId: run.runId, taskId: task.id, dispatchId: worker?.dispatchId,
         run, task, worker, messages, title: task.title, preview: task.resultTitle || (task.dependencies?.length ? `等待：${task.dependencies.join('、')}` : '') || task.result || messages[0]?.body || task.spec,
-        summary: dormant ? `任务状态：${task.status}`
+        summary: task.status === 'blocked' ? `需要人回复${unattended ? ' · 无 Router 可处理' : ''} · ${task.blockedQuestion || blockedQuestion(task)}`
+          : unattended ? `无人值守 · 无 Router 可处理 · 任务状态：${task.status}`
           : task.status === 'failed' ? `失败${task.resultTitle || task.result ? ` · ${task.resultTitle || task.result}` : ' · 任务记录标记失败'}`
-          : task.status === 'blocked' ? task.blockedQuestion || blockedQuestion(task)
           : task.status === 'pending' ? (task.result.slice(0, 120) || '待派发 · 等外部事件') : task.status === 'ready' ? '就绪 · 等待派发'
           : worker?.liveness === 'live' ? (worker.activity === 'working' ? '正在执行' : worker.activity === 'waiting' ? '窗口等待输入' : '执行窗口在线')
           : section === 'history' ? `任务状态：${task.status}` : '已派发 · 运行情况待确认',
